@@ -41,13 +41,16 @@ def start_browser(email, password):
     browser_path = os.path.abspath(BROWSER_FILE)
 
     return subprocess.Popen(
-        [
-            sys.executable,
-            browser_path,
-            email,
-            password
-        ]
-    )
+    [
+        sys.executable,
+        browser_path,
+        email,
+        password
+    ],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True
+)
 
 
 def clean_output(text):
@@ -149,6 +152,14 @@ async def bandit(ctx, region, email, password):
             asyncio.to_thread(browser_proc.wait),
             timeout=360
         )
+        
+        stdout, stderr = browser_proc.communicate()
+
+        print("BROWSER STDOUT:")
+        print(stdout)
+
+        print("BROWSER STDERR:")
+        print(stderr)
 
         # wait for session file
         for _ in range(30):
