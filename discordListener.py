@@ -1,8 +1,7 @@
-
 import sys
-import os
 import re
 import time
+import socket
 import asyncio
 import subprocess
 
@@ -81,15 +80,44 @@ def stop_process(process):
     try:
         process.terminate()
         process.wait(timeout=5)
+
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait(timeout=5)
+
     except Exception as e:
-        print(f"[CLEANUP] {e}")
+        print(f"[CLEANUP ERROR] {e}", flush=True)
+
+
+async def wait_for_proxy(process, timeout=300):
+
+    deadline = time.monotonic() + timeout
+
+    while time.monotonic() < deadline:
+
+        if process.poll() is not None:
+            raise RuntimeError(
+                f"mitmproxy exited unexpectedly "
+                f"with code {process.returncode}"
+            )
+
+        try:
+            with socket.create_connection(
+                ("127.0.0.1", 8080),
+                timeout=1
+            ):
+                return
+
+        except OSError:
+            await asyncio.sleep(0.5)
+
+    raise RuntimeError(
+        f"mitmproxy did not become ready within {timeout} seconds"
+    )
 
 
 # --------------------------------------------------
-# Existing output formatting
+# Output formatting
 # --------------------------------------------------
 
 def clean_output(text):
@@ -110,8 +138,8 @@ def clean_output(text):
 
         if in_upcoming:
             line = line.replace("Not Spawned", "")
+            line = re.sub(r"\s{2,}", " ", line).rstrip()
 
-        line = re.sub(r"\s{2,}", " ", line).rstrip()
         lines.append(line)
 
     cleaned = "\n".join(lines)
@@ -190,21 +218,40 @@ async def send_output(destination, output):
 # Shared browser login and polling process
 # --------------------------------------------------
 
-async def execute_bandit(region, email, password, progress_callback=None):
+async def execute_bandit(
+    region,
+    email,
+    password,
+    destination
+):
+
     sniffer_proc = None
     browser_proc = None
 
     try:
+        # Send initial progress message directly to destination.
+        await log("[DISCORD] Sending initial login message")
+
+        await destination.send(
+            "```Logging in with browser and getting auth token...```"
+        )
+
+        await log("[DISCORD] Initial login message sent")
+
         # Remove stale session
         SESSION_FILE.unlink(missing_ok=True)
 
-        # Start traffic interception
+        # Start mitmproxy
+        await log("[SNIFFER] Starting mitmproxy")
+
         sniffer_proc = start_sniffer()
 
-        # Give mitmproxy time to initialise
-        await asyncio.sleep(1)
+        # Wait for actual proxy readiness
+        await wait_for_proxy(sniffer_proc)
 
         # Start browser login
+        await log("[BROWSER] Starting browser login")
+
         browser_proc = start_browser(email, password)
 
         try:
@@ -212,14 +259,17 @@ async def execute_bandit(region, email, password, progress_callback=None):
                 asyncio.to_thread(browser_proc.communicate),
                 timeout=360
             )
+
         except asyncio.TimeoutError:
-            raise RuntimeError("Browser login timed out after 360 seconds")
+            raise RuntimeError(
+                "Browser login timed out after 360 seconds"
+            )
 
-        print("[BROWSER] STDOUT:")
-        print(stdout)
-
-        print("[BROWSER] STDERR:")
-        print(stderr)
+        if browser_proc.returncode != 0:
+            raise RuntimeError(
+                f"Browser process exited with code "
+                f"{browser_proc.returncode}"
+            )
 
         # Wait for session file
         for _ in range(30):
@@ -227,9 +277,11 @@ async def execute_bandit(region, email, password, progress_callback=None):
                 break
 
             await asyncio.sleep(1)
+
         else:
             raise RuntimeError("session.json not found")
 
+        # Load session
         session = load_session(str(SESSION_FILE))
 
         auth_token = session.get("auth_token")
@@ -238,18 +290,14 @@ async def execute_bandit(region, email, password, progress_callback=None):
         if not auth_token or not client_version:
             raise RuntimeError("Invalid session data")
 
-        print(
-            f"[SESSION] "
-            f"auth_token_found={bool(auth_token)} "
-            f"client_version={client_version}"
+        # Send second progress message directly to destination.
+        await destination.send(
+            "```Running special exe with the info provided and found...```"
         )
 
-        if progress_callback:
-            await progress_callback(
-                "```Running special exe with the info provided and found...```"
-            )
+        # Run polling executable
+        await log("[POLL] Starting poll_bandits.exe")
 
-        # Run the existing polling executable
         result = await asyncio.to_thread(
             subprocess.run,
             [
@@ -264,16 +312,26 @@ async def execute_bandit(region, email, password, progress_callback=None):
             timeout=120
         )
 
-        output = (result.stdout or "") + (result.stderr or "")
+        await log(
+            f"[POLL] Finished with exit code {result.returncode}"
+        )
+
+        output = (
+            (result.stdout or "")
+            + (result.stderr or "")
+        )
 
         output = clean_output(output)
         output = add_relative_times(output)
 
+        if not output.strip():
+            output = "(no output)"
+
         return output
 
     finally:
-        stop_process(browser_proc)
-        stop_process(sniffer_proc)
+        await asyncio.to_thread(stop_process, browser_proc)
+        await asyncio.to_thread(stop_process, sniffer_proc)
 
 
 # --------------------------------------------------
@@ -283,34 +341,24 @@ async def execute_bandit(region, email, password, progress_callback=None):
 @bot.command()
 async def bandit(ctx, region, email, password):
 
-    print(
-        f"[COMMAND] "
-        f"guild={ctx.guild.name if ctx.guild else 'DM'} "
-        f"user={ctx.author} "
-        f"region={region} "
-        f"email={email}"
-    )
-
     if RUN_LOCK.locked():
-        await ctx.send("Another bandit run is in progress. Waiting...")
+        await ctx.send(
+            "Another bandit run is in progress. Waiting..."
+        )
 
     async with RUN_LOCK:
-        try:
-            await ctx.send(
-                "```Logging in with browser and getting auth token...```"
-            )
 
+        try:
             output = await execute_bandit(
                 region,
                 email,
                 password,
-                progress_callback=ctx.send
+                destination=ctx
             )
 
             await send_output(ctx, output)
 
         except Exception as e:
-            print(f"[MANUAL RUN ERROR] {repr(e)}")
             await ctx.send(
                 f"```ERROR:\n{str(e)[:1800]}```"
             )
@@ -321,6 +369,7 @@ async def bandit(ctx, region, email, password):
 # --------------------------------------------------
 
 class ScheduleModal(discord.ui.Modal):
+
     def __init__(self):
         super().__init__(
             title="Configure Bandit Schedule",
@@ -385,7 +434,10 @@ class ScheduleModal(discord.ui.Modal):
             next_run = time.time() + interval_seconds
 
             next_run_text = discord.utils.format_dt(
-                datetime.fromtimestamp(next_run, timezone.utc),
+                datetime.fromtimestamp(
+                    next_run,
+                    timezone.utc
+                ),
                 style="F"
             )
 
@@ -399,6 +451,13 @@ class ScheduleModal(discord.ui.Modal):
                 ephemeral=True
             )
 
+            await log(
+                f"[SCHEDULE] Configuration replaced "
+                f"region={region} "
+                f"channel={interaction.channel_id} "
+                f"interval={interval_seconds}"
+            )
+
         except Exception as e:
             await interaction.response.send_message(
                 f"Could not save schedule:\n`{str(e)[:1000]}`",
@@ -407,6 +466,7 @@ class ScheduleModal(discord.ui.Modal):
 
 
 class ScheduleSetupView(discord.ui.View):
+
     def __init__(self):
         super().__init__(timeout=300)
 
@@ -415,7 +475,9 @@ class ScheduleSetupView(discord.ui.View):
         style=discord.ButtonStyle.primary
     )
     async def configure(self, interaction, button):
-        await interaction.response.send_modal(ScheduleModal())
+        await interaction.response.send_modal(
+            ScheduleModal()
+        )
 
 
 # --------------------------------------------------
@@ -434,11 +496,15 @@ async def schedule(ctx):
 
 
 def format_timestamp(timestamp):
+
     if not timestamp:
         return "Not scheduled"
 
     return discord.utils.format_dt(
-        datetime.fromtimestamp(timestamp, timezone.utc),
+        datetime.fromtimestamp(
+            timestamp,
+            timezone.utc
+        ),
         style="F"
     )
 
@@ -473,7 +539,9 @@ async def schedule_status(ctx):
         )
 
     if config["last_error"]:
-        message += f"Last error: `{config['last_error'][:500]}`"
+        message += (
+            f"Last error: `{config['last_error'][:500]}`"
+        )
 
     await ctx.send(message)
 
@@ -500,7 +568,9 @@ async def schedule_disable(ctx):
         await ctx.send("No schedule has been configured.")
         return
 
-    await ctx.send("Schedule disabled. Manual `!bandit` runs remain available.")
+    await ctx.send(
+        "Schedule disabled. Manual `!bandit` runs remain available."
+    )
 
 
 # --------------------------------------------------
@@ -510,9 +580,6 @@ async def schedule_disable(ctx):
 async def scheduled_run():
 
     async with RUN_LOCK:
-
-        # Reload configuration after acquiring the lock.
-        # It may have changed while waiting for another run.
 
         status = store.get_status()
 
@@ -531,14 +598,23 @@ async def scheduled_run():
         channel = None
 
         try:
-            channel = bot.get_channel(status["channel_id"])
+            channel = bot.get_channel(
+                status["channel_id"]
+            )
 
             if channel is None:
-                channel = await bot.fetch_channel(status["channel_id"])
+                channel = await bot.fetch_channel(
+                    status["channel_id"]
+                )
 
             config = store.get_config()
 
-            print(
+            if not config:
+                raise RuntimeError(
+                    "Schedule configuration disappeared"
+                )
+
+            await log(
                 f"[SCHEDULE] Starting scheduled run "
                 f"region={config['region']} "
                 f"interval={config['interval_seconds']}"
@@ -547,38 +623,35 @@ async def scheduled_run():
             output = await execute_bandit(
                 config["region"],
                 config["email"],
-                config["password"]
+                config["password"],
+                destination=channel
             )
 
             await send_output(channel, output)
 
             store.record_run("success")
 
-            print("[SCHEDULE] Run completed successfully")
+            await log(
+                "[SCHEDULE] Run completed successfully"
+            )
 
         except Exception as e:
-
-            print(f"[SCHEDULE ERROR] {repr(e)}")
 
             store.record_run("failed", repr(e))
 
             if channel:
                 try:
                     await channel.send(
-                        f"```SCHEDULED RUN FAILED:\n{str(e)[:1800]}```"
+                        f"```ERROR:\n{str(e)[:1800]}```"
                     )
+
                 except Exception as send_error:
-                    print(
-                        f"[SCHEDULE] Could not send failure message: "
-                        f"{repr(send_error)}"
-                    )
+                    pass
 
 
 async def scheduler_loop():
 
     await bot.wait_until_ready()
-
-    print("[SCHEDULER] Background scheduler started")
 
     while not bot.is_closed():
 
@@ -608,10 +681,14 @@ async def on_ready():
 
     global scheduler_task
 
-    print(f"Logged in as {bot.user}")
-
     if scheduler_task is None or scheduler_task.done():
-        scheduler_task = asyncio.create_task(scheduler_loop())
+        scheduler_task = asyncio.create_task(
+            scheduler_loop()
+        )
 
+
+# --------------------------------------------------
+# Run bot
+# --------------------------------------------------
 
 bot.run(TOKEN)
