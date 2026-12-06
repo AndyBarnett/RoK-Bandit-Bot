@@ -347,7 +347,7 @@ async def execute_bandit(
 # --------------------------------------------------
 
 @bot.command()
-async def bandit(ctx, region, email, password):
+async def bandit(ctx, region, email, password, *, channel_name=None):
 
     if RUN_LOCK.locked():
         await ctx.send(
@@ -357,14 +357,20 @@ async def bandit(ctx, region, email, password):
     async with RUN_LOCK:
 
         try:
+            destination = (
+                resolve_output_channel(ctx.guild, channel_name)
+                if channel_name
+                else ctx
+            )
+
             output = await execute_bandit(
                 region,
                 email,
                 password,
-                destination=ctx
+                destination=destination
             )
 
-            await send_output(ctx, output)
+            await send_output(destination, output)
 
         except Exception as e:
             await ctx.send(
@@ -378,7 +384,7 @@ async def bandit(ctx, region, email, password):
 
 def resolve_output_channel(guild, value):
     if guild is None:
-        raise ValueError("Schedule output channels require a server")
+        raise ValueError("Output channels require a server")
 
     text = value.strip()
 

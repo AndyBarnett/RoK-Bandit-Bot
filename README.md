@@ -69,6 +69,13 @@ netsh winhttp set proxy 127.0.0.1:8080
 run:
 python discordListener.py <discord bot auth token>
 
+Manual bandit runs use `!bandit <region> <email> <password> [destination channel name]`.
+Omit the destination to send the run's messages in the channel where the command
+was issued. To send them elsewhere, add the destination channel name (or
+`#channel-name`) after the password, for example:
+
+`!bandit am2 player@example.com password bandit-results`
+
 or run as a service if it keeps killing itself:
 Install service worker:
 Invoke-WebRequest -Uri "https://nssm.cc/release/nssm-2.24.zip" -OutFile "$env:USERPROFILE\Downloads\nssm.zip" -UseBasicParsing
