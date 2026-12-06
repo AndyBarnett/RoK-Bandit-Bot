@@ -130,6 +130,7 @@ def init_db():
                 email TEXT NOT NULL,
                 password BLOB NOT NULL,
                 channel_id INTEGER NOT NULL,
+                configured_channel_id INTEGER,
                 interval_seconds INTEGER NOT NULL,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 next_run_at REAL,
@@ -138,6 +139,17 @@ def init_db():
                 last_error TEXT
             )
         """)
+
+        columns = {
+            row["name"]
+            for row in db.execute("PRAGMA table_info(schedule)")
+        }
+
+        if "configured_channel_id" not in columns:
+            db.execute(
+                "ALTER TABLE schedule "
+                "ADD COLUMN configured_channel_id INTEGER"
+            )
 
 
 # --------------------------------------------------
@@ -195,7 +207,14 @@ def format_interval(seconds):
 # Configuration management
 # --------------------------------------------------
 
-def replace_config(region, email, password, channel_id, interval_seconds):
+def replace_config(
+    region,
+    email,
+    password,
+    channel_id,
+    configured_channel_id,
+    interval_seconds
+):
     encrypted_password = encrypt_password(password)
     next_run = time.time() + interval_seconds
 
@@ -207,6 +226,7 @@ def replace_config(region, email, password, channel_id, interval_seconds):
                 email,
                 password,
                 channel_id,
+                configured_channel_id,
                 interval_seconds,
                 enabled,
                 next_run_at,
@@ -214,13 +234,14 @@ def replace_config(region, email, password, channel_id, interval_seconds):
                 last_status,
                 last_error
             )
-            VALUES (1, ?, ?, ?, ?, ?, 1, ?, NULL, NULL, NULL)
+            VALUES (1, ?, ?, ?, ?, ?, ?, 1, ?, NULL, NULL, NULL)
 
             ON CONFLICT(id) DO UPDATE SET
                 region = excluded.region,
                 email = excluded.email,
                 password = excluded.password,
                 channel_id = excluded.channel_id,
+                configured_channel_id = excluded.configured_channel_id,
                 interval_seconds = excluded.interval_seconds,
                 enabled = 1,
                 next_run_at = excluded.next_run_at,
@@ -232,6 +253,7 @@ def replace_config(region, email, password, channel_id, interval_seconds):
             email,
             encrypted_password,
             channel_id,
+            configured_channel_id,
             interval_seconds,
             next_run
         ))

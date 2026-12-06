@@ -208,18 +208,35 @@ def split_output(output):
         first_part = output
         second_part = ""
 
-    first_part = first_part[:1900]
-    second_part = second_part[:1900]
-
-    return [
-        part for part in (first_part, second_part)
-        if part
-    ]
+    return first_part[:1900], second_part[:1900]
 
 
-async def send_output(destination, output):
-    for part in split_output(output):
-        await destination.send(part)
+async def send_scheduled_output(notification_channel, output_channel, output):
+    previous_output, upcoming_output = split_output(output)
+
+    if previous_output:
+        await notification_channel.send(previous_output)
+
+    if upcoming_output:
+        await output_channel.send(upcoming_output)
+
+
+async def resolve_notification_channel(config, fallback):
+    channel_id = (
+        config.get("configured_channel_id")
+        if config
+        else None
+    )
+
+    if channel_id is None:
+        return fallback
+
+    channel = bot.get_channel(channel_id)
+
+    if channel is None:
+        channel = await bot.fetch_channel(channel_id)
+
+    return channel
 
 
 # --------------------------------------------------
@@ -349,31 +366,47 @@ async def execute_bandit(
 @bot.command()
 async def bandit(ctx, region, email, password, *, channel_name=None):
 
-    if RUN_LOCK.locked():
+    try:
+        config = store.get_status()
+        notification_channel = await resolve_notification_channel(
+            config,
+            ctx
+        )
+        output_channel = (
+            resolve_output_channel(ctx.guild, channel_name)
+            if channel_name
+            else ctx
+        )
+
+    except Exception as e:
         await ctx.send(
+            f"```ERROR:\n{str(e)[:1800]}```"
+        )
+        return
+
+    if RUN_LOCK.locked():
+        await notification_channel.send(
             "Another bandit run is in progress. Waiting..."
         )
 
     async with RUN_LOCK:
 
         try:
-            destination = (
-                resolve_output_channel(ctx.guild, channel_name)
-                if channel_name
-                else ctx
-            )
-
             output = await execute_bandit(
                 region,
                 email,
                 password,
-                destination=destination
+                destination=notification_channel
             )
 
-            await send_output(destination, output)
+            await send_scheduled_output(
+                notification_channel,
+                output_channel,
+                output
+            )
 
         except Exception as e:
-            await ctx.send(
+            await notification_channel.send(
                 f"```ERROR:\n{str(e)[:1800]}```"
             )
 
@@ -496,6 +529,7 @@ class ScheduleModal(discord.ui.Modal):
                 email=email,
                 password=password,
                 channel_id=channel.id,
+                configured_channel_id=interaction.channel_id,
                 interval_seconds=interval_seconds
             )
 
@@ -596,6 +630,7 @@ async def schedule_status(ctx):
         f"Region: `{config['region']}`\n"
         f"Email: `{config['email']}`\n"
         f"Interval: `{store.format_interval(config['interval_seconds'])}`\n"
+        f"Configured in: <#{config.get('configured_channel_id') or config['channel_id']}>\n"
         f"Destination: <#{config['channel_id']}>\n"
         f"Next run: {format_timestamp(config['next_run_at'])}\n"
     )
@@ -663,18 +698,11 @@ async def scheduled_run():
         if time.time() < status["next_run_at"]:
             return
 
-        channel = None
+        output_channel = None
+        notification_channel = None
+        config = None
 
         try:
-            channel = bot.get_channel(
-                status["channel_id"]
-            )
-
-            if channel is None:
-                channel = await bot.fetch_channel(
-                    status["channel_id"]
-                )
-
             config = store.get_config()
 
             if not config:
@@ -682,9 +710,33 @@ async def scheduled_run():
                     "Schedule configuration disappeared"
                 )
 
+            notification_channel_id = (
+                config.get("configured_channel_id")
+                or status.get("configured_channel_id")
+                or status["channel_id"]
+            )
+            notification_channel = bot.get_channel(
+                notification_channel_id
+            )
+
+            if notification_channel is None:
+                notification_channel = await bot.fetch_channel(
+                    notification_channel_id
+                )
+
+            output_channel = bot.get_channel(
+                status["channel_id"]
+            )
+
+            if output_channel is None:
+                output_channel = await bot.fetch_channel(
+                    status["channel_id"]
+                )
+
             await log(
                 f"[SCHEDULE] Starting scheduled run "
                 f"output_channel={status['channel_id']} "
+                f"configured_channel={notification_channel_id} "
                 f"region={config['region']} "
                 f"interval={config['interval_seconds']}"
             )
@@ -693,10 +745,14 @@ async def scheduled_run():
                 config["region"],
                 config["email"],
                 config["password"],
-                destination=channel
+                destination=notification_channel
             )
 
-            await send_output(channel, output)
+            await send_scheduled_output(
+                notification_channel,
+                output_channel,
+                output
+            )
 
             store.record_run("success")
 
@@ -715,7 +771,22 @@ async def scheduled_run():
             )
 
             try:
-                await channel.send(
+                if notification_channel is None:
+                    notification_channel_id = (
+                        (config or {}).get("configured_channel_id")
+                        or status.get("configured_channel_id")
+                        or status["channel_id"]
+                    )
+                    notification_channel = bot.get_channel(
+                        notification_channel_id
+                    )
+
+                    if notification_channel is None:
+                        notification_channel = await bot.fetch_channel(
+                            notification_channel_id
+                        )
+
+                await notification_channel.send(
                     f"Scheduled bandit run failed:\n"
                     f"```\n{repr(e)}\n```"
                 )
@@ -723,7 +794,7 @@ async def scheduled_run():
             except Exception as send_error:
                 await log(
                     f"[SCHEDULE] Could not send error message to "
-                    f"output_channel={status['channel_id']} "
+                    f"configured_channel={notification_channel_id} "
                     f"error={repr(send_error)}"
                 )
 
