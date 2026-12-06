@@ -44,6 +44,14 @@ store.init_db()
 
 
 # --------------------------------------------------
+# Logging
+# --------------------------------------------------
+
+async def log(message):
+    await asyncio.to_thread(print, message, flush=True)
+
+
+# --------------------------------------------------
 # Subprocess management
 # --------------------------------------------------
 
@@ -368,6 +376,46 @@ async def bandit(ctx, region, email, password):
 # Schedule configuration modal
 # --------------------------------------------------
 
+def resolve_output_channel(guild, value):
+    if guild is None:
+        raise ValueError("Schedule output channels require a server")
+
+    text = value.strip()
+
+    mention_match = re.fullmatch(r"<#(\d+)>", text)
+    if mention_match:
+        channel_id = int(mention_match.group(1))
+        channel = guild.get_channel(channel_id)
+        if isinstance(channel, discord.TextChannel):
+            return channel
+        raise ValueError("That channel mention is not a text channel")
+
+    if text.isdigit():
+        channel = guild.get_channel(int(text))
+        if isinstance(channel, discord.TextChannel):
+            return channel
+        raise ValueError("That channel ID is not a text channel")
+
+    name = text[1:].strip() if text.startswith("#") else text
+    name = name.casefold()
+
+    if not name:
+        raise ValueError("Channel name cannot be empty")
+
+    matches = [
+        channel for channel in guild.text_channels
+        if channel.name.casefold() == name
+    ]
+
+    if not matches:
+        raise ValueError(f"Channel '{text}' was not found in this server")
+
+    if len(matches) > 1:
+        raise ValueError(f"Channel name '{text}' is ambiguous")
+
+    return matches[0]
+
+
 class ScheduleModal(discord.ui.Modal):
 
     def __init__(self):
@@ -404,10 +452,18 @@ class ScheduleModal(discord.ui.Modal):
             required=True
         )
 
+        self.channel = discord.ui.TextInput(
+            label="Output Channel",
+            placeholder="Channel name, ID, or mention",
+            max_length=100,
+            required=True
+        )
+
         self.add_item(self.region)
         self.add_item(self.email)
         self.add_item(self.password)
         self.add_item(self.interval)
+        self.add_item(self.channel)
 
     async def on_submit(self, interaction):
 
@@ -415,9 +471,15 @@ class ScheduleModal(discord.ui.Modal):
             region = self.region.value.strip()
             email = self.email.value.strip()
             password = self.password.value
+            channel_value = self.channel.value.strip()
 
             if not region or not email or not password:
                 raise ValueError("All fields are required")
+
+            # Resolve output channel
+            guild = interaction.guild
+
+            channel = resolve_output_channel(guild, channel_value)
 
             interval_seconds = store.parse_interval(
                 self.interval.value
@@ -427,7 +489,7 @@ class ScheduleModal(discord.ui.Modal):
                 region=region,
                 email=email,
                 password=password,
-                channel_id=interaction.channel_id,
+                channel_id=channel.id,
                 interval_seconds=interval_seconds
             )
 
@@ -445,7 +507,7 @@ class ScheduleModal(discord.ui.Modal):
                 f"**Schedule saved successfully.**\n"
                 f"Region: `{region}`\n"
                 f"Interval: `{store.format_interval(interval_seconds)}`\n"
-                f"Destination: <#{interaction.channel_id}>\n"
+                f"Destination: <#{channel.id}>\n"
                 f"First run: {next_run_text}\n"
                 f"Status: Enabled",
                 ephemeral=True
@@ -453,9 +515,9 @@ class ScheduleModal(discord.ui.Modal):
 
             await log(
                 f"[SCHEDULE] Configuration replaced "
-                f"region={region} "
-                f"channel={interaction.channel_id} "
-                f"interval={interval_seconds}"
+                f"created_in_channel={interaction.channel_id} "
+                f"output_channel={channel.id} "
+                f"region={region} interval={interval_seconds}"
             )
 
         except Exception as e:
@@ -616,6 +678,7 @@ async def scheduled_run():
 
             await log(
                 f"[SCHEDULE] Starting scheduled run "
+                f"output_channel={status['channel_id']} "
                 f"region={config['region']} "
                 f"interval={config['interval_seconds']}"
             )
@@ -632,26 +695,38 @@ async def scheduled_run():
             store.record_run("success")
 
             await log(
-                "[SCHEDULE] Run completed successfully"
+                f"[SCHEDULE] Run completed successfully "
+                f"output_channel={status['channel_id']}"
             )
 
         except Exception as e:
-
             store.record_run("failed", repr(e))
 
-            if channel:
-                try:
-                    await channel.send(
-                        f"```ERROR:\n{str(e)[:1800]}```"
-                    )
+            await log(
+                f"[SCHEDULE ERROR] output_channel="
+                f"{status.get('channel_id') if status else 'unknown'} "
+                f"error={repr(e)}"
+            )
 
-                except Exception as send_error:
-                    pass
+            try:
+                await channel.send(
+                    f"Scheduled bandit run failed:\n"
+                    f"```\n{repr(e)}\n```"
+                )
+
+            except Exception as send_error:
+                await log(
+                    f"[SCHEDULE] Could not send error message to "
+                    f"output_channel={status['channel_id']} "
+                    f"error={repr(send_error)}"
+                )
 
 
 async def scheduler_loop():
 
     await bot.wait_until_ready()
+
+    await log("[SCHEDULER] Background scheduler started")
 
     while not bot.is_closed():
 
@@ -667,7 +742,7 @@ async def scheduler_loop():
                 await scheduled_run()
 
         except Exception as e:
-            print(f"[SCHEDULER ERROR] {repr(e)}")
+            await log(f"[SCHEDULER ERROR] {repr(e)}")
 
         await asyncio.sleep(5)
 
@@ -685,6 +760,8 @@ async def on_ready():
         scheduler_task = asyncio.create_task(
             scheduler_loop()
         )
+
+    await log(f"Logged in as {bot.user}")
 
 
 # --------------------------------------------------
