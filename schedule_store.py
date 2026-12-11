@@ -4,11 +4,17 @@ import sqlite3
 import sys
 import time
 
+from contextlib import contextmanager
 from pathlib import Path
 from ctypes import wintypes
 
 
 DB_FILE = Path(__file__).resolve().parent / "schedule.sqlite3"
+ALLIANCES = (
+    "Battle Frenzy",
+    "Second Best",
+    "Lost Tribe",
+)
 
 
 # --------------------------------------------------
@@ -115,17 +121,42 @@ def decrypt_password(encrypted):
 # Database
 # --------------------------------------------------
 
+@contextmanager
 def get_connection():
     connection = sqlite3.connect(DB_FILE, timeout=30)
     connection.row_factory = sqlite3.Row
-    return connection
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
 
 
 def init_db():
     with get_connection() as db:
+        table = db.execute("""
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'table' AND name = 'schedule'
+        """).fetchone()
+
+        if table:
+            columns = {
+                row["name"]
+                for row in db.execute("PRAGMA table_info(schedule)")
+            }
+
+            if "alliance" not in columns:
+                db.execute("DROP TABLE schedule")
+
         db.execute("""
             CREATE TABLE IF NOT EXISTS schedule (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
+                alliance TEXT PRIMARY KEY
+                    CHECK (alliance IN (
+                        'Battle Frenzy',
+                        'Second Best',
+                        'Lost Tribe'
+                    )),
                 region TEXT NOT NULL,
                 email TEXT NOT NULL,
                 password BLOB NOT NULL,
@@ -139,17 +170,6 @@ def init_db():
                 last_error TEXT
             )
         """)
-
-        columns = {
-            row["name"]
-            for row in db.execute("PRAGMA table_info(schedule)")
-        }
-
-        if "configured_channel_id" not in columns:
-            db.execute(
-                "ALTER TABLE schedule "
-                "ADD COLUMN configured_channel_id INTEGER"
-            )
 
 
 # --------------------------------------------------
@@ -208,6 +228,7 @@ def format_interval(seconds):
 # --------------------------------------------------
 
 def replace_config(
+    alliance,
     region,
     email,
     password,
@@ -215,13 +236,16 @@ def replace_config(
     configured_channel_id,
     interval_seconds
 ):
+    if alliance not in ALLIANCES:
+        raise ValueError("Alliance must be one of: " + ", ".join(ALLIANCES))
+
     encrypted_password = encrypt_password(password)
     next_run = time.time() + interval_seconds
 
     with get_connection() as db:
         db.execute("""
             INSERT INTO schedule (
-                id,
+                alliance,
                 region,
                 email,
                 password,
@@ -234,9 +258,9 @@ def replace_config(
                 last_status,
                 last_error
             )
-            VALUES (1, ?, ?, ?, ?, ?, ?, 1, ?, NULL, NULL, NULL)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, NULL, NULL)
 
-            ON CONFLICT(id) DO UPDATE SET
+            ON CONFLICT(alliance) DO UPDATE SET
                 region = excluded.region,
                 email = excluded.email,
                 password = excluded.password,
@@ -249,6 +273,7 @@ def replace_config(
                 last_status = NULL,
                 last_error = NULL
         """, (
+            alliance,
             region,
             email,
             encrypted_password,
@@ -259,10 +284,11 @@ def replace_config(
         ))
 
 
-def get_config():
+def get_config(alliance):
     with get_connection() as db:
         row = db.execute(
-            "SELECT * FROM schedule WHERE id = 1"
+            "SELECT * FROM schedule WHERE alliance = ?",
+            (alliance,)
         ).fetchone()
 
     if row is None:
@@ -274,28 +300,38 @@ def get_config():
     return config
 
 
-def get_status():
+def get_status(alliance):
     with get_connection() as db:
         row = db.execute(
-            "SELECT * FROM schedule WHERE id = 1"
+            "SELECT * FROM schedule WHERE alliance = ?",
+            (alliance,)
         ).fetchone()
 
     return dict(row) if row else None
+
+
+def get_statuses():
+    with get_connection() as db:
+        rows = db.execute(
+            "SELECT * FROM schedule ORDER BY alliance"
+        ).fetchall()
+
+    return [dict(row) for row in rows]
 
 
 # --------------------------------------------------
 # Enable / disable
 # --------------------------------------------------
 
-def enable_schedule():
+def enable_schedule(alliance):
     now = time.time()
 
     with get_connection() as db:
         row = db.execute("""
             SELECT interval_seconds, enabled, next_run_at
             FROM schedule
-            WHERE id = 1
-        """).fetchone()
+            WHERE alliance = ?
+        """, (alliance,)).fetchone()
 
         if row is None:
             return False
@@ -307,16 +343,17 @@ def enable_schedule():
             UPDATE schedule
             SET enabled = 1,
                 next_run_at = ?
-            WHERE id = 1
-        """, (now + row["interval_seconds"],))
+            WHERE alliance = ?
+        """, (now + row["interval_seconds"], alliance))
 
     return True
 
 
-def disable_schedule():
+def disable_schedule(alliance):
     with get_connection() as db:
         row = db.execute(
-            "SELECT id FROM schedule WHERE id = 1"
+            "SELECT alliance FROM schedule WHERE alliance = ?",
+            (alliance,)
         ).fetchone()
 
         if row is None:
@@ -326,8 +363,8 @@ def disable_schedule():
             UPDATE schedule
             SET enabled = 0,
                 next_run_at = NULL
-            WHERE id = 1
-        """)
+            WHERE alliance = ?
+        """, (alliance,))
 
     return True
 
@@ -336,15 +373,15 @@ def disable_schedule():
 # Run tracking
 # --------------------------------------------------
 
-def record_run(status, error=None):
+def record_run(alliance, status, error=None):
     now = time.time()
 
     with get_connection() as db:
         row = db.execute("""
             SELECT interval_seconds, enabled
             FROM schedule
-            WHERE id = 1
-        """).fetchone()
+            WHERE alliance = ?
+        """, (alliance,)).fetchone()
 
         if row is None:
             return
@@ -361,10 +398,11 @@ def record_run(status, error=None):
                 last_status = ?,
                 last_error = ?,
                 next_run_at = ?
-            WHERE id = 1
+            WHERE alliance = ?
         """, (
             now,
             status,
             str(error)[:1000] if error else None,
-            next_run
+            next_run,
+            alliance
         ))

@@ -367,9 +367,8 @@ async def execute_bandit(
 async def bandit(ctx, region, email, password, *, channel_name=None):
 
     try:
-        config = store.get_status()
         notification_channel = await resolve_notification_channel(
-            config,
+            None,
             ctx
         )
         output_channel = (
@@ -457,11 +456,13 @@ def resolve_output_channel(guild, value):
 
 class ScheduleModal(discord.ui.Modal):
 
-    def __init__(self):
+    def __init__(self, alliance):
         super().__init__(
             title="Configure Bandit Schedule",
             timeout=300
         )
+
+        self.alliance = alliance
 
         self.region = discord.ui.TextInput(
             label="Region",
@@ -525,6 +526,7 @@ class ScheduleModal(discord.ui.Modal):
             )
 
             store.replace_config(
+                alliance=self.alliance,
                 region=region,
                 email=email,
                 password=password,
@@ -545,6 +547,7 @@ class ScheduleModal(discord.ui.Modal):
 
             await interaction.response.send_message(
                 f"**Schedule saved successfully.**\n"
+                f"Alliance: `{self.alliance}`\n"
                 f"Region: `{region}`\n"
                 f"Interval: `{store.format_interval(interval_seconds)}`\n"
                 f"Destination: <#{channel.id}>\n"
@@ -554,7 +557,8 @@ class ScheduleModal(discord.ui.Modal):
             )
 
             await log(
-                f"[SCHEDULE] Configuration replaced "
+                f"[SCHEDULE] Configuration saved "
+                f"alliance={self.alliance!r} "
                 f"created_in_channel={interaction.channel_id} "
                 f"output_channel={channel.id} "
                 f"region={region} interval={interval_seconds}"
@@ -571,15 +575,127 @@ class ScheduleSetupView(discord.ui.View):
 
     def __init__(self):
         super().__init__(timeout=300)
+        self.add_item(AllianceSelect())
 
-    @discord.ui.button(
-        label="Configure schedule",
-        style=discord.ButtonStyle.primary
-    )
-    async def configure(self, interaction, button):
-        await interaction.response.send_modal(
-            ScheduleModal()
+
+class AllianceSelect(discord.ui.Select):
+
+    def __init__(self):
+        super().__init__(
+            placeholder="Alliance",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(label=alliance, value=alliance)
+                for alliance in store.ALLIANCES
+            ]
         )
+
+    async def callback(self, interaction):
+        await interaction.response.send_modal(
+            ScheduleModal(self.values[0])
+        )
+
+
+class ScheduleActionView(discord.ui.View):
+
+    def __init__(self, action):
+        super().__init__(timeout=300)
+        self.add_item(ScheduleActionSelect(action))
+
+
+class ScheduleActionSelect(discord.ui.Select):
+
+    def __init__(self, action):
+        self.action = action
+        super().__init__(
+            placeholder="Alliance",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(label=alliance, value=alliance)
+                for alliance in store.ALLIANCES
+            ]
+        )
+
+    async def callback(self, interaction):
+        alliance = self.values[0]
+
+        if self.action == "disable":
+            if not store.disable_schedule(alliance):
+                await interaction.response.send_message(
+                    f"No schedule has been configured for {alliance}.",
+                    ephemeral=True
+                )
+                return
+
+            await interaction.response.send_message(
+                f"Schedule for **{alliance}** disabled. "
+                "Manual `!bandit` runs remain available.",
+                ephemeral=True
+            )
+            return
+
+        if not store.enable_schedule(alliance):
+            await interaction.response.send_message(
+                f"No schedule has been configured for {alliance}.",
+                ephemeral=True
+            )
+            return
+
+        config = store.get_status(alliance)
+        await interaction.response.send_message(
+            f"Schedule for **{alliance}** enabled.\n"
+            f"Next run: {format_timestamp(config['next_run_at'])}",
+            ephemeral=True
+        )
+
+
+class ScheduleRunView(discord.ui.View):
+
+    def __init__(self, configs):
+        super().__init__(timeout=300)
+        self.add_item(ScheduleRunSelect(configs))
+
+
+class ScheduleRunSelect(discord.ui.Select):
+
+    def __init__(self, configs):
+        super().__init__(
+            placeholder="Alliance",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label=config["alliance"],
+                    value=config["alliance"]
+                )
+                for config in configs
+            ]
+        )
+
+    async def callback(self, interaction):
+        alliance = self.values[0]
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        if not store.get_status(alliance):
+            await interaction.edit_original_response(
+                content=f"No schedule has been configured for {alliance}."
+            )
+            return
+
+        succeeded = await run_saved_schedule(alliance)
+        if succeeded:
+            message = (
+                f"Saved schedule for **{alliance}** completed successfully."
+            )
+        else:
+            message = (
+                f"Saved schedule for **{alliance}** could not be completed. "
+                "Check the configured notification channel for details."
+            )
+
+        await interaction.edit_original_response(content=message)
 
 
 # --------------------------------------------------
@@ -591,8 +707,10 @@ async def schedule(ctx):
 
     await ctx.send(
         "**Bandit schedule configuration**\n"
-        "Press the button below to configure or replace "
-        "the global schedule.",
+        "Select an Alliance below to configure or replace its schedule.\n"
+        "Use `!schedule disable` or `!schedule enable` to choose an "
+        "Alliance and change its schedule status. Use `!schedule run` "
+        "to run a saved schedule immediately.",
         view=ScheduleSetupView()
     )
 
@@ -612,20 +730,48 @@ def format_timestamp(timestamp):
 
 
 @schedule.command(name="status")
-async def schedule_status(ctx):
+async def schedule_status(ctx, *, alliance=None):
 
-    config = store.get_status()
+    if alliance:
+        try:
+            alliance = resolve_alliance(alliance)
+        except ValueError as e:
+            await ctx.send(str(e))
+            return
 
-    if config is None:
-        await ctx.send("No schedule has been configured.")
+        config = store.get_status(alliance)
+        if config is None:
+            await ctx.send(f"No schedule has been configured for {alliance}.")
+            return
+
+        await ctx.send(format_schedule_status(config))
         return
 
-    enabled = bool(config["enabled"])
+    configs = store.get_statuses()
+    if not configs:
+        await ctx.send("No schedules have been configured.")
+        return
 
-    status_text = "Enabled" if enabled else "Disabled"
+    await ctx.send("\n".join(
+        format_schedule_summary(config)
+        for config in configs
+    ))
 
+
+def resolve_alliance(value):
+    for alliance in store.ALLIANCES:
+        if alliance.casefold() == value.strip().casefold():
+            return alliance
+
+    choices = ", ".join(store.ALLIANCES)
+    raise ValueError(f"Alliance must be one of: {choices}")
+
+
+def format_schedule_status(config):
+    status_text = "Enabled" if config["enabled"] else "Disabled"
     message = (
         f"**Bandit Schedule Status**\n"
+        f"Alliance: `{config['alliance']}`\n"
         f"Status: **{status_text}**\n"
         f"Region: `{config['region']}`\n"
         f"Email: `{config['email']}`\n"
@@ -646,33 +792,85 @@ async def schedule_status(ctx):
             f"Last error: `{config['last_error'][:500]}`"
         )
 
-    await ctx.send(message)
+    return message
+
+
+def format_schedule_summary(config):
+    status_text = "Enabled" if config["enabled"] else "Disabled"
+    return (
+        f"**{config['alliance']}** - {status_text}\n"
+        f"Region: `{config['region']}` | "
+        f"Email: `{config['email']}` | "
+        f"Interval: `{store.format_interval(config['interval_seconds'])}`\n"
+        f"Destination: <#{config['channel_id']}> | "
+        f"Next run: {format_timestamp(config['next_run_at'])}"
+    )
 
 
 @schedule.command(name="enable")
-async def schedule_enable(ctx):
+async def schedule_enable(ctx, *, alliance=None):
 
-    if not store.enable_schedule():
-        await ctx.send("No schedule has been configured.")
+    if not alliance:
+        await ctx.send(
+            "Select an Alliance to enable its schedule:",
+            view=ScheduleActionView("enable")
+        )
         return
 
-    config = store.get_status()
+    try:
+        alliance = resolve_alliance(alliance)
+    except ValueError as e:
+        await ctx.send(str(e))
+        return
+
+    if not store.enable_schedule(alliance):
+        await ctx.send(f"No schedule has been configured for {alliance}.")
+        return
+
+    config = store.get_status(alliance)
 
     await ctx.send(
-        f"Schedule enabled.\n"
+        f"Schedule for **{alliance}** enabled.\n"
         f"Next run: {format_timestamp(config['next_run_at'])}"
     )
 
 
 @schedule.command(name="disable")
-async def schedule_disable(ctx):
+async def schedule_disable(ctx, *, alliance=None):
 
-    if not store.disable_schedule():
-        await ctx.send("No schedule has been configured.")
+    if not alliance:
+        await ctx.send(
+            "Select an Alliance to disable its schedule:",
+            view=ScheduleActionView("disable")
+        )
+        return
+
+    try:
+        alliance = resolve_alliance(alliance)
+    except ValueError as e:
+        await ctx.send(str(e))
+        return
+
+    if not store.disable_schedule(alliance):
+        await ctx.send(f"No schedule has been configured for {alliance}.")
         return
 
     await ctx.send(
-        "Schedule disabled. Manual `!bandit` runs remain available."
+        f"Schedule for **{alliance}** disabled. "
+        "Manual `!bandit` runs remain available."
+    )
+
+
+@schedule.command(name="run")
+async def schedule_run(ctx):
+    configs = store.get_statuses()
+    if not configs:
+        await ctx.send("No schedules have been configured.")
+        return
+
+    await ctx.send(
+        "Select an Alliance to run its saved schedule configuration:",
+        view=ScheduleRunView(configs)
     )
 
 
@@ -680,40 +878,44 @@ async def schedule_disable(ctx):
 # Background scheduler
 # --------------------------------------------------
 
-async def scheduled_run():
+async def run_saved_schedule(alliance, scheduled=False):
 
     async with RUN_LOCK:
 
-        status = store.get_status()
+        status = store.get_status(alliance)
 
         if not status:
-            return
-
-        if not status["enabled"]:
-            return
-
-        if not status["next_run_at"]:
-            return
-
-        if time.time() < status["next_run_at"]:
-            return
+            return False
 
         output_channel = None
         notification_channel = None
         config = None
+        run_type = "scheduled" if scheduled else "manual"
+        notification_channel_id = (
+            status.get("configured_channel_id")
+            or status["channel_id"]
+        )
 
         try:
-            config = store.get_config()
+            config = store.get_config(alliance)
 
             if not config:
                 raise RuntimeError(
                     "Schedule configuration disappeared"
                 )
 
+            status = config
+
+            if scheduled and (
+                not status["enabled"]
+                or not status["next_run_at"]
+                or time.time() < status["next_run_at"]
+            ):
+                return False
+
             notification_channel_id = (
                 config.get("configured_channel_id")
-                or status.get("configured_channel_id")
-                or status["channel_id"]
+                or config["channel_id"]
             )
             notification_channel = bot.get_channel(
                 notification_channel_id
@@ -734,7 +936,8 @@ async def scheduled_run():
                 )
 
             await log(
-                f"[SCHEDULE] Starting scheduled run "
+                f"[SCHEDULE] Starting {run_type} run "
+                f"alliance={alliance!r} "
                 f"output_channel={status['channel_id']} "
                 f"configured_channel={notification_channel_id} "
                 f"region={config['region']} "
@@ -754,29 +957,29 @@ async def scheduled_run():
                 output
             )
 
-            store.record_run("success")
+            store.record_run(alliance, "success")
 
             await log(
-                f"[SCHEDULE] Run completed successfully "
+                f"[SCHEDULE] {run_type.capitalize()} run completed "
+                f"successfully "
+                f"alliance={alliance!r} "
                 f"output_channel={status['channel_id']}"
             )
+            return True
 
         except Exception as e:
-            store.record_run("failed", repr(e))
+            store.record_run(alliance, "failed", repr(e))
 
             await log(
-                f"[SCHEDULE ERROR] output_channel="
+                f"[SCHEDULE ERROR] {run_type} "
+                f"alliance={alliance!r} "
+                f"output_channel="
                 f"{status.get('channel_id') if status else 'unknown'} "
                 f"error={repr(e)}"
             )
 
             try:
                 if notification_channel is None:
-                    notification_channel_id = (
-                        (config or {}).get("configured_channel_id")
-                        or status.get("configured_channel_id")
-                        or status["channel_id"]
-                    )
                     notification_channel = bot.get_channel(
                         notification_channel_id
                     )
@@ -787,7 +990,7 @@ async def scheduled_run():
                         )
 
                 await notification_channel.send(
-                    f"Scheduled bandit run failed:\n"
+                    f"{run_type.capitalize()} bandit run failed:\n"
                     f"```\n{repr(e)}\n```"
                 )
 
@@ -797,6 +1000,12 @@ async def scheduled_run():
                     f"configured_channel={notification_channel_id} "
                     f"error={repr(send_error)}"
                 )
+
+            return False
+
+
+async def scheduled_run(alliance):
+    return await run_saved_schedule(alliance, scheduled=True)
 
 
 async def scheduler_loop():
@@ -808,15 +1017,13 @@ async def scheduler_loop():
     while not bot.is_closed():
 
         try:
-            status = store.get_status()
-
-            if (
-                status
-                and status["enabled"]
-                and status["next_run_at"]
-                and time.time() >= status["next_run_at"]
-            ):
-                await scheduled_run()
+            for status in store.get_statuses():
+                if (
+                    status["enabled"]
+                    and status["next_run_at"]
+                    and time.time() >= status["next_run_at"]
+                ):
+                    await scheduled_run(status["alliance"])
 
         except Exception as e:
             await log(f"[SCHEDULER ERROR] {repr(e)}")
