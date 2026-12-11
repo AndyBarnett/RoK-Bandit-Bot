@@ -76,6 +76,12 @@ was issued. To send them elsewhere, add the destination channel name (or
 
 `!bandit am2 player@example.com password bandit-results`
 
+Configure saved alliance schedules with `!schedule`, then use `!schedule run`
+and select an alliance to run its saved configuration immediately. This uses
+the region, account, and channel settings stored for that alliance; the schedule
+does not need to be enabled or due. Use `!schedule status`, `!schedule enable`,
+and `!schedule disable` to manage saved schedules.
+
 or run as a service if it keeps killing itself:
 Install service worker:
 Invoke-WebRequest -Uri "https://nssm.cc/release/nssm-2.24.zip" -OutFile "$env:USERPROFILE\Downloads\nssm.zip" -UseBasicParsing
