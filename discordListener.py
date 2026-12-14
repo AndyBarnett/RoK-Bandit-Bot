@@ -244,6 +244,10 @@ async def resolve_notification_channel(config, fallback):
 # Shared browser login and polling process
 # --------------------------------------------------
 
+class PollBanditError(RuntimeError):
+    pass
+
+
 async def execute_bandit(
     region,
     email,
@@ -324,23 +328,64 @@ async def execute_bandit(
         # Run polling executable
         await log("[POLL] Starting poll_bandits.exe")
 
-        result = await asyncio.to_thread(
-            subprocess.run,
-            [
-                str(POLL_EXE),
-                region,
-                auth_token,
-                client_version
-            ],
-            cwd=str(BASE_DIR),
-            capture_output=True,
-            text=True,
-            timeout=120
-        )
+        max_poll_attempts = SCHEDULE_RETRY_COUNT + 1
+        result = None
 
-        await log(
-            f"[POLL] Finished with exit code {result.returncode}"
-        )
+        for poll_attempt in range(1, max_poll_attempts + 1):
+            try:
+                result = await asyncio.to_thread(
+                    subprocess.run,
+                    [
+                        str(POLL_EXE),
+                        region,
+                        auth_token,
+                        client_version
+                    ],
+                    cwd=str(BASE_DIR),
+                    capture_output=True,
+                    text=True,
+                    timeout=120
+                )
+            except (subprocess.TimeoutExpired, OSError) as e:
+                result = None
+                poll_output = repr(e)
+                exit_code = "unavailable"
+            else:
+                poll_output = (
+                    (result.stdout or "")
+                    + (result.stderr or "")
+                ).strip()
+                exit_code = result.returncode
+
+            await log(
+                f"[POLL] Finished attempt={poll_attempt}/"
+                f"{max_poll_attempts} with exit code {exit_code}"
+            )
+
+            missing_content = "missing field `content`" in poll_output
+
+            if (
+                result is not None
+                and result.returncode == 0
+                and not missing_content
+            ):
+                break
+
+            if poll_attempt < max_poll_attempts:
+                retries_remaining = max_poll_attempts - poll_attempt
+                await destination.send(
+                    "The mysterious exe failed "
+                    f"(attempt {poll_attempt}/{max_poll_attempts}); "
+                    f"trying {retries_remaining} more time(s) with the "
+                    "same session tokens..."
+                )
+            else:
+                raise PollBanditError(
+                    f"The mysterious exe failed after "
+                    f"{max_poll_attempts} attempts "
+                    f"(exit code {exit_code}). "
+                    f"Output: {poll_output or '(no output)'}"
+                )
 
         output = (
             (result.stdout or "")
@@ -981,7 +1026,10 @@ async def run_saved_schedule(alliance, scheduled=False):
                 return True
 
             except Exception as e:
-                if attempt < max_attempts:
+                if (
+                    attempt < max_attempts
+                    and not isinstance(e, PollBanditError)
+                ):
                     await log(
                         f"[SCHEDULE] {run_type.capitalize()} run failed "
                         f"on attempt={attempt}/{max_attempts}; "
