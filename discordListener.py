@@ -966,7 +966,11 @@ async def run_saved_schedule(alliance, scheduled=False):
                     output
                 )
 
-                store.record_run(alliance, "success")
+                store.record_run(
+                    alliance,
+                    "success",
+                    advance_next_run=scheduled
+                )
 
                 await log(
                     f"[SCHEDULE] {run_type.capitalize()} run completed "
@@ -986,7 +990,12 @@ async def run_saved_schedule(alliance, scheduled=False):
                     )
                     continue
 
-                store.record_run(alliance, "failed", repr(e))
+                store.record_run(
+                    alliance,
+                    "failed",
+                    repr(e),
+                    advance_next_run=scheduled
+                )
 
                 await log(
                     f"[SCHEDULE ERROR] {run_type} "

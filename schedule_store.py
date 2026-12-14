@@ -373,7 +373,7 @@ def disable_schedule(alliance):
 # Run tracking
 # --------------------------------------------------
 
-def record_run(alliance, status, error=None):
+def record_run(alliance, status, error=None, advance_next_run=True):
     now = time.time()
 
     with get_connection() as db:
@@ -397,12 +397,16 @@ def record_run(alliance, status, error=None):
             SET last_run_at = ?,
                 last_status = ?,
                 last_error = ?,
-                next_run_at = ?
+                next_run_at = CASE
+                    WHEN ? THEN ?
+                    ELSE next_run_at
+                END
             WHERE alliance = ?
         """, (
             now,
             status,
             str(error)[:1000] if error else None,
+            advance_next_run,
             next_run,
             alliance
         ))
