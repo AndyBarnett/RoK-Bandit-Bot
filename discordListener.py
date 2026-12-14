@@ -34,6 +34,7 @@ SESSION_FILE = BASE_DIR / "session.json"
 
 RUN_LOCK = asyncio.Lock()
 scheduler_task = None
+SCHEDULE_RETRY_COUNT = 2
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -882,126 +883,143 @@ async def run_saved_schedule(alliance, scheduled=False):
 
     async with RUN_LOCK:
 
-        status = store.get_status(alliance)
-
-        if not status:
-            return False
-
+        status = None
         output_channel = None
         notification_channel = None
-        config = None
         run_type = "scheduled" if scheduled else "manual"
-        notification_channel_id = (
-            status.get("configured_channel_id")
-            or status["channel_id"]
-        )
+        notification_channel_id = None
 
-        try:
-            config = store.get_config(alliance)
+        max_attempts = SCHEDULE_RETRY_COUNT + 1 if scheduled else 1
 
-            if not config:
-                raise RuntimeError(
-                    "Schedule configuration disappeared"
+        for attempt in range(1, max_attempts + 1):
+            output_channel = None
+            notification_channel = None
+
+            try:
+                status = store.get_status(alliance)
+
+                if not status:
+                    return False
+
+                notification_channel_id = (
+                    status.get("configured_channel_id")
+                    or status["channel_id"]
                 )
+                config = store.get_config(alliance)
 
-            status = config
+                if not config:
+                    raise RuntimeError(
+                        "Schedule configuration disappeared"
+                    )
 
-            if scheduled and (
-                not status["enabled"]
-                or not status["next_run_at"]
-                or time.time() < status["next_run_at"]
-            ):
-                return False
+                status = config
 
-            notification_channel_id = (
-                config.get("configured_channel_id")
-                or config["channel_id"]
-            )
-            notification_channel = bot.get_channel(
-                notification_channel_id
-            )
+                if scheduled and (
+                    not status["enabled"]
+                    or not status["next_run_at"]
+                    or time.time() < status["next_run_at"]
+                ):
+                    return False
 
-            if notification_channel is None:
-                notification_channel = await bot.fetch_channel(
+                notification_channel_id = (
+                    config.get("configured_channel_id")
+                    or config["channel_id"]
+                )
+                notification_channel = bot.get_channel(
                     notification_channel_id
                 )
 
-            output_channel = bot.get_channel(
-                status["channel_id"]
-            )
-
-            if output_channel is None:
-                output_channel = await bot.fetch_channel(
-                    status["channel_id"]
-                )
-
-            await log(
-                f"[SCHEDULE] Starting {run_type} run "
-                f"alliance={alliance!r} "
-                f"output_channel={status['channel_id']} "
-                f"configured_channel={notification_channel_id} "
-                f"region={config['region']} "
-                f"interval={config['interval_seconds']}"
-            )
-
-            output = await execute_bandit(
-                config["region"],
-                config["email"],
-                config["password"],
-                destination=notification_channel
-            )
-
-            await send_scheduled_output(
-                notification_channel,
-                output_channel,
-                output
-            )
-
-            store.record_run(alliance, "success")
-
-            await log(
-                f"[SCHEDULE] {run_type.capitalize()} run completed "
-                f"successfully "
-                f"alliance={alliance!r} "
-                f"output_channel={status['channel_id']}"
-            )
-            return True
-
-        except Exception as e:
-            store.record_run(alliance, "failed", repr(e))
-
-            await log(
-                f"[SCHEDULE ERROR] {run_type} "
-                f"alliance={alliance!r} "
-                f"output_channel="
-                f"{status.get('channel_id') if status else 'unknown'} "
-                f"error={repr(e)}"
-            )
-
-            try:
                 if notification_channel is None:
-                    notification_channel = bot.get_channel(
+                    notification_channel = await bot.fetch_channel(
                         notification_channel_id
                     )
 
+                output_channel = bot.get_channel(
+                    status["channel_id"]
+                )
+
+                if output_channel is None:
+                    output_channel = await bot.fetch_channel(
+                        status["channel_id"]
+                    )
+
+                await log(
+                    f"[SCHEDULE] Starting {run_type} run "
+                    f"attempt={attempt}/{max_attempts} "
+                    f"alliance={alliance!r} "
+                    f"output_channel={status['channel_id']} "
+                    f"configured_channel={notification_channel_id} "
+                    f"region={config['region']} "
+                    f"interval={config['interval_seconds']}"
+                )
+
+                output = await execute_bandit(
+                    config["region"],
+                    config["email"],
+                    config["password"],
+                    destination=notification_channel
+                )
+
+                await send_scheduled_output(
+                    notification_channel,
+                    output_channel,
+                    output
+                )
+
+                store.record_run(alliance, "success")
+
+                await log(
+                    f"[SCHEDULE] {run_type.capitalize()} run completed "
+                    f"successfully "
+                    f"alliance={alliance!r} "
+                    f"output_channel={status['channel_id']}"
+                )
+                return True
+
+            except Exception as e:
+                if attempt < max_attempts:
+                    await log(
+                        f"[SCHEDULE] {run_type.capitalize()} run failed "
+                        f"on attempt={attempt}/{max_attempts}; "
+                        f"retrying alliance={alliance!r} "
+                        f"error={repr(e)}"
+                    )
+                    continue
+
+                store.record_run(alliance, "failed", repr(e))
+
+                await log(
+                    f"[SCHEDULE ERROR] {run_type} "
+                    f"alliance={alliance!r} "
+                    f"output_channel="
+                    f"{status.get('channel_id') if status else 'unknown'} "
+                    f"error={repr(e)}"
+                )
+
+                try:
                     if notification_channel is None:
-                        notification_channel = await bot.fetch_channel(
+                        notification_channel = bot.get_channel(
                             notification_channel_id
                         )
 
-                await notification_channel.send(
-                    f"{run_type.capitalize()} bandit run failed:\n"
-                    f"```\n{repr(e)}\n```"
-                )
+                        if notification_channel is None:
+                            notification_channel = await bot.fetch_channel(
+                                notification_channel_id
+                            )
 
-            except Exception as send_error:
-                await log(
-                    f"[SCHEDULE] Could not send error message to "
-                    f"configured_channel={notification_channel_id} "
-                    f"error={repr(send_error)}"
-                )
+                    await notification_channel.send(
+                        f"{run_type.capitalize()} bandit run failed:\n"
+                        f"```\n{repr(e)}\n```"
+                    )
 
-            return False
+                except Exception as send_error:
+                    await log(
+                        f"[SCHEDULE] Could not send error message to "
+                        f"configured_channel={notification_channel_id} "
+                        f"error={repr(send_error)}"
+                    )
+
+                return False
 
 
 async def scheduled_run(alliance):
